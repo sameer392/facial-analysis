@@ -458,6 +458,108 @@ class ModelIntegrityTests(Fixture):
         self.assertEqual(factory.calls, [])
 
 
+class LicencePolicyTests(Fixture):
+    """H9.3b-4a.1: explicit purpose-based licence policy. Internal evaluation only where stated."""
+
+    def internal_only_dir(self, name="internal-only"):
+        return self.make_model(name, licence="internal_evaluation_only")
+
+    def engine_for(self, model_dir, purpose, factory=None):
+        cfg = fwe.FasterWhisperConfig(device="cpu", compute_type="int8", model_dir=model_dir, purpose=purpose)
+        return fwe.FasterWhisperEngine(cfg, models_root=self.models, runtime_root=self.runtime,
+                                       model_factory=factory or FakeFactory(), version_provider=good_versions)
+
+    def test_internal_evaluation_only_is_accepted_for_internal_evaluation(self):
+        summary = guard.verify_model_dir(self.internal_only_dir(), root=self.models, purpose="internal_evaluation")
+        self.assertEqual(summary["licence_status"], "internal_evaluation_only")
+        self.assertEqual(summary["purpose"], "internal_evaluation")
+
+    def test_internal_evaluation_only_is_refused_for_commercial_use(self):
+        with self.assertRaises(guard.ModelIntegrityError):
+            guard.verify_model_dir(self.internal_only_dir("io-commercial"), root=self.models, purpose="commercial")
+
+    def test_internal_evaluation_only_is_refused_for_redistribution_even_if_authorised(self):
+        with self.assertRaises(guard.ModelIntegrityError):
+            guard.verify_model_dir(self.internal_only_dir("io-redist"), root=self.models, purpose="redistribution",
+                                   redistribution_authorised=True)
+
+    def test_adapter_default_purpose_refuses_internal_only_before_loading(self):
+        factory = FakeFactory()
+        cfg = fwe.FasterWhisperConfig(device="cpu", compute_type="int8", model_dir=self.internal_only_dir("io-default"))
+        engine = fwe.FasterWhisperEngine(cfg, models_root=self.models, runtime_root=self.runtime,
+                                         model_factory=factory, version_provider=good_versions)
+        with self.assertRaises(guard.ModelIntegrityError):
+            engine.transcribe(signal(), 16000, TranscriptionRequest(language="en"))
+        self.assertEqual(factory.calls, [])
+
+    def test_adapter_internal_evaluation_purpose_accepts_internal_only(self):
+        factory = FakeFactory()
+        engine = self.engine_for(self.internal_only_dir("io-adapter"), "internal_evaluation", factory)
+        engine.transcribe(signal(), 16000, TranscriptionRequest(language="en"))
+        self.assertEqual(len(factory.calls), 1)
+
+    def test_cleared_is_accepted_for_internal_and_commercial_use(self):
+        d = self.make_model("cleared-policy", licence="cleared")
+        guard.verify_model_dir(d, root=self.models, purpose="internal_evaluation")
+        guard.verify_model_dir(d, root=self.models, purpose="commercial")
+
+    def test_cleared_does_not_imply_redistribution(self):
+        d = self.make_model("cleared-redist", licence="cleared")
+        with self.assertRaises(guard.ModelIntegrityError):
+            guard.verify_model_dir(d, root=self.models, purpose="redistribution")
+
+    def test_cleared_redistribution_requires_an_explicit_authorisation(self):
+        d = self.make_model("cleared-authorised", licence="cleared")
+        guard.verify_model_dir(d, root=self.models, purpose="redistribution", redistribution_authorised=True)
+
+    def test_under_review_and_not_cleared_are_refused_for_every_purpose(self):
+        for status in ("under review", "not cleared"):
+            d = self.make_model(status.replace(" ", "-"), licence=status)
+            for purpose in guard.PURPOSES:
+                with self.subTest(status=status, purpose=purpose):
+                    with self.assertRaises(guard.ModelIntegrityError):
+                        guard.verify_model_dir(d, root=self.models, purpose=purpose, redistribution_authorised=True)
+
+    def test_unknown_status_and_purpose_values_fail_closed(self):
+        self.assertFalse(guard.licence_allows("probably fine", "internal_evaluation"))
+        self.assertFalse(guard.licence_allows(None, "commercial"))
+        with self.assertRaises(ValueError):
+            guard.licence_allows("cleared", "marketing")
+
+    def test_unknown_status_in_a_manifest_is_refused(self):
+        d = self.make_model("unknown-status", extra=lambda m: {**m, "licence_status": "probably fine"})
+        with self.assertRaises(guard.ModelIntegrityError):
+            guard.verify_model_dir(d, root=self.models, purpose="internal_evaluation")
+
+    def test_missing_licence_status_is_refused(self):
+        d = self.make_model("missing-status", extra=lambda m: {k: v for k, v in m.items() if k != "licence_status"})
+        with self.assertRaises(guard.ModelIntegrityError):
+            guard.verify_model_dir(d, root=self.models, purpose="internal_evaluation")
+
+    def test_invalid_purpose_in_configuration_is_refused(self):
+        with self.assertRaises(ConfigError):
+            fwe.FasterWhisperConfig(device="cpu", compute_type="int8", model_dir=self.model_dir,
+                                    purpose="marketing").validate()
+
+    def test_manifest_hash_binds_the_manifest_contents(self):
+        d = self.internal_only_dir("hash-bind")
+        before = guard.verify_model_dir(d, root=self.models, purpose="internal_evaluation")["manifest_sha256"]
+        path = d / guard.MANIFEST_NAME
+        self.assertEqual(before, hashlib.sha256(path.read_bytes()).hexdigest())
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["model_name"] = "changed"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        after = guard.verify_model_dir(d, root=self.models, purpose="internal_evaluation")["manifest_sha256"]
+        self.assertEqual(after, hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertNotEqual(before, after)
+
+    def test_exact_file_set_is_enforced_for_internal_evaluation(self):
+        d = self.internal_only_dir("exact-set")
+        (d / "undeclared.bin").write_bytes(b"extra")
+        with self.assertRaises(guard.ModelIntegrityError):
+            guard.verify_model_dir(d, root=self.models, purpose="internal_evaluation")
+
+
 class GpuLockTests(Fixture):
     def setUp(self):
         super().setUp()

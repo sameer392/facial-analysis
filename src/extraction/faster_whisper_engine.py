@@ -8,8 +8,8 @@ Safety rules
 - device is mandatory: "cuda" or "cpu". There is no silent fallback from CUDA to CPU.
 - compute_type is fixed per device: "float16" on CUDA, "int8" on CPU. Any other pairing is refused.
 - The model directory must resolve inside C:\\AI\\asr-models\\ and must pass manifest verification
-  (asr_runtime_guard.verify_model_dir) before the model is loaded. A licence status other than
-  "cleared" is refused.
+  (asr_runtime_guard.verify_model_dir) before the model is loaded. The licence status must explicitly
+  permit the configured purpose (default "commercial", which only "cleared" permits).
 - The installed faster-whisper and CTranslate2 versions must equal the approved pins.
 - CUDA inference holds the GPU lock for the whole call, so only one GPU job runs at a time.
 - Nothing is imported or loaded at module import time. The ASR runtime is imported only when a
@@ -48,6 +48,7 @@ from extraction.asr_interface import (  # noqa: E402
 from extraction.asr_runtime_guard import (  # noqa: E402
     ASR_MODELS_ROOT,
     ASR_RUNTIME_ROOT,
+    PURPOSES,
     GpuLock,
     load_manifest,
     resolve_inside,
@@ -78,6 +79,7 @@ class FasterWhisperConfig:
     beam_size: int = 5
     word_timestamps: bool = True
     vad_filter: bool = False
+    purpose: str = "commercial"  # fail closed: internal evaluation must be requested explicitly
 
     def validate(self) -> "FasterWhisperConfig":
         if self.device is None:
@@ -98,6 +100,8 @@ class FasterWhisperConfig:
             raise ConfigError("word_timestamps must be true: the dataset requires word-level timing")
         if self.vad_filter is not False:
             raise ConfigError("vad_filter must be false in this phase")
+        if self.purpose not in PURPOSES:
+            raise ConfigError(f"purpose must be one of {', '.join(PURPOSES)}")
         return self
 
 
@@ -176,7 +180,7 @@ class FasterWhisperEngine(AsrEngine):
 
     def _load_model(self):
         if self._model is None:
-            self._verified = verify_model_dir(self.model_dir, root=self.models_root, require_cleared=True)
+            self._verified = verify_model_dir(self.model_dir, root=self.models_root, purpose=self.config.purpose)
             self._check_versions()
             self._model = self._model_factory(self.model_dir, self.config.device, self.config.compute_type)
         return self._model

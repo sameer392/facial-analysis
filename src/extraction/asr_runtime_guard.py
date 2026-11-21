@@ -42,7 +42,18 @@ from extraction.audio_acquisition import _pid_alive  # noqa: E402
 MANIFEST_NAME = "model_manifest.json"
 MANIFEST_VERSION = 1
 LICENCE_CLEARED = "cleared"
-LICENCE_STATUSES = ("cleared", "not cleared", "under review")
+LICENCE_INTERNAL_ONLY = "internal_evaluation_only"
+LICENCE_STATUSES = ("cleared", LICENCE_INTERNAL_ONLY, "not cleared", "under review")
+PURPOSES = ("internal_evaluation", "commercial", "redistribution")
+# What each licence status permits. Unknown statuses and purposes are refused (fail closed).
+# "cleared" does not imply redistribution: that needs an explicit, separate authorisation.
+_AUTHORISED_ONLY = "authorised_only"
+_USE_POLICY = {
+    "cleared": {"internal_evaluation": True, "commercial": True, "redistribution": _AUTHORISED_ONLY},
+    LICENCE_INTERNAL_ONLY: {"internal_evaluation": True, "commercial": False, "redistribution": False},
+    "under review": {"internal_evaluation": False, "commercial": False, "redistribution": False},
+    "not cleared": {"internal_evaluation": False, "commercial": False, "redistribution": False},
+}
 ASR_MODELS_ROOT = Path(r"C:\AI\asr-models")
 ASR_RUNTIME_ROOT = Path(r"C:\AI\asr-runtime")
 GPU_LOCK_NAME = "gpu.lock"
@@ -139,7 +150,21 @@ def load_manifest(model_dir: Path) -> tuple[dict, str]:
     return data, hashlib.sha256(raw).hexdigest()
 
 
-def verify_model_dir(model_dir, *, root=ASR_MODELS_ROOT, require_cleared: bool = True) -> dict:
+def licence_allows(status, purpose: str, *, redistribution_authorised: bool = False) -> bool:
+    """True only if the licence status explicitly permits the purpose. Unknown values are refused."""
+    if purpose not in PURPOSES:
+        raise ValueError(f"unknown purpose {purpose!r}; use one of {', '.join(PURPOSES)}")
+    policy = _USE_POLICY.get(status)
+    if policy is None:
+        return False
+    rule = policy[purpose]
+    if rule == _AUTHORISED_ONLY:
+        return redistribution_authorised is True
+    return rule is True
+
+
+def verify_model_dir(model_dir, *, root=ASR_MODELS_ROOT, purpose: str = "commercial",
+                     redistribution_authorised: bool = False) -> dict:
     """Verify a model directory against its manifest before any load. Fails closed.
 
     Returns a summary with the manifest hash, so the run metadata can record exactly what was loaded.
@@ -147,9 +172,10 @@ def verify_model_dir(model_dir, *, root=ASR_MODELS_ROOT, require_cleared: bool =
     """
     resolved = resolve_inside(model_dir, root)
     manifest, manifest_sha = load_manifest(resolved)
-    if require_cleared and manifest["licence_status"] != LICENCE_CLEARED:
+    if not licence_allows(manifest["licence_status"], purpose,
+                          redistribution_authorised=redistribution_authorised):
         raise ModelIntegrityError(
-            f"licence status is {manifest['licence_status']!r}; normal transcription requires 'cleared'")
+            f"licence status {manifest['licence_status']!r} does not permit the {purpose!r} purpose")
     declared = {entry["name"]: entry for entry in manifest["files"]}
     for name, entry in declared.items():
         path = resolved / name
@@ -168,6 +194,7 @@ def verify_model_dir(model_dir, *, root=ASR_MODELS_ROOT, require_cleared: bool =
         "source_repository": manifest["source_repository"],
         "revision": manifest["revision"],
         "licence_status": manifest["licence_status"],
+        "purpose": purpose,
         "manifest_sha256": manifest_sha,
         "file_count": len(declared),
         "path": str(resolved),
