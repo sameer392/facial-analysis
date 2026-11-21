@@ -1,6 +1,5 @@
 ﻿# Virtual environment (not committed)
-.venv/
-.venv-asr/
+.venv*/
 
 # Python cache
 __pycache__/
